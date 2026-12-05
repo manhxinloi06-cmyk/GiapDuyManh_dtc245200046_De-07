@@ -1,0 +1,151 @@
+﻿using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json;
+using Microsoft.AspNetCore.SignalR.Client;
+using Support.Shared.Contracts;
+
+var apiBaseUrl = args.Length > 0 ? args[0].TrimEnd('/') : "http://localhost:5000";
+
+using var http = new HttpClient
+{
+    BaseAddress = new Uri(apiBaseUrl)
+};
+
+Console.WriteLine("=== Support.Client (Chapter 5 - REST + SignalR + GraphQL + gRPC) ===");
+Console.WriteLine($"Target API: {apiBaseUrl}\n");
+
+// 1. Thiet lap ket noi SignalR voi WithAutomaticReconnect
+await using var connection = new HubConnectionBuilder()
+    .WithUrl($"{apiBaseUrl}/hubs/tickets")
+    .WithAutomaticReconnect()
+    .Build();
+
+var resolvedTcs = new TaskCompletionSource();
+
+connection.On<TicketStatusChangedMessage>("TicketStatusChanged", message =>
+{
+    var assignee = string.IsNullOrWhiteSpace(message.AssignedGroup)
+        ? ""
+        : $" | Group: {message.AssignedGroup} ({message.AssignedAgent})";
+    Console.WriteLine(
+        $"[SignalR {message.UpdatedAt:HH:mm:ss}] Ticket {message.TicketId}: {message.OldStatus} -> {message.NewStatus}{assignee} | Note: {message.Note}");
+
+    if (message.NewStatus == TicketStatuses.Resolved)
+    {
+        resolvedTcs.TrySetResult();
+    }
+});
+
+connection.Reconnecting += _ =>
+{
+    Console.WriteLine("[SignalR Lifecycle] Dang thu ket noi lai...");
+    return Task.CompletedTask;
+};
+
+connection.Closed += _ =>
+{
+    Console.WriteLine("[SignalR Lifecycle] Ket noi SignalR da dong.");
+    return Task.CompletedTask;
+};
+
+await connection.StartAsync();
+Console.WriteLine("1. Da ket noi SignalR Hub (/hubs/tickets).");
+
+// 2. Dang ky theo doi theo userId
+const string currentUser = "user03";
+await connection.InvokeAsync("WatchUser", currentUser);
+Console.WriteLine($"2. Da dang ky nhom SignalR cho nguoi dung '{currentUser}'.\n");
+
+// 3. Tao yeu cau ho tro moi qua REST API
+Console.WriteLine("3. Gui POST /tickets de tao yeu cau moi...");
+var createRequest = new CreateTicketRequest(
+    UserId: currentUser,
+    Title: "Can ho tro cai dat VPN",
+    Content: "Huong dan cau hinh VPN cho may tinh ca nhan khi lam viec tu xa",
+    Priority: "High");
+
+var createResponse = await http.PostAsJsonAsync("/tickets", createRequest);
+if (createResponse.StatusCode != HttpStatusCode.Created)
+{
+    await PrintApiErrorAsync(createResponse);
+    return;
+}
+
+var created = await createResponse.Content.ReadFromJsonAsync<TicketDetailDto>();
+Console.WriteLine($"   Da tao ticket {created!.Id} (trang thai REST: {created.Status}, Group: {created.AssignedGroup ?? "chua gan"}, Agent: {created.AssignedAgent ?? "chua gan"})");
+
+// 4. Theo doi rieng ticket vua tao va mo phong cap nhat trang thai qua PATCH
+await connection.InvokeAsync("WatchTicket", created.Id.ToString());
+await Task.Delay(300);
+
+Console.WriteLine("\n4. Cap nhat trang thai InProgress -> Resolved qua PATCH /tickets/{id}/status...");
+await http.PatchAsJsonAsync(
+    $"/tickets/{created.Id}/status",
+    new UpdateTicketStatusRequest("InProgress", "agent-it-01", "Dang ho tro cau hinh VPN"));
+
+await Task.Delay(300);
+
+await http.PatchAsJsonAsync(
+    $"/tickets/{created.Id}/status",
+    new UpdateTicketStatusRequest("Resolved", "agent-it-01", "Da hoan tat cai dat VPN thanh cong"));
+
+await Task.WhenAny(resolvedTcs.Task, Task.Delay(TimeSpan.FromSeconds(5)));
+
+// 5. Dong bo lai trang thai cuoi cung bang REST API
+var latest = await http.GetFromJsonAsync<TicketDetailDto>($"/tickets/{created.Id}");
+Console.WriteLine($"\n5. Trang thai cuoi doc lai bang REST: {latest?.Status} (So lich su: {latest?.History.Count})");
+
+// 6. Truy van GraphQL linh hoat theo truong (Chapter 4)
+Console.WriteLine("\n6. Truy van GraphQL theo tung man hinh:");
+var compactQuery = """
+query {
+  tickets {
+    id
+    title
+    status
+  }
+}
+""";
+
+var dashboardQuery = """
+query {
+  tickets {
+    id
+    userId
+    title
+    priority
+    status
+    assignedGroup
+    assignedAgent
+    historyCount
+  }
+}
+""";
+
+await SendGraphqlQueryAsync(http, "Truy van rut gon (id, title, status)", compactQuery);
+await SendGraphqlQueryAsync(http, "Truy van dashboard (kem assignedGroup, assignedAgent, historyCount)", dashboardQuery);
+
+static async Task SendGraphqlQueryAsync(HttpClient http, string label, string query)
+{
+    Console.WriteLine($"\n   --- {label} ---");
+    var resp = await http.PostAsJsonAsync("/graphql", new GraphqlRequestDto(query));
+    var body = await resp.Content.ReadFromJsonAsync<GraphqlResponseDto>();
+    if (!resp.IsSuccessStatusCode)
+    {
+        Console.WriteLine($"   Loi {(int)resp.StatusCode}: {string.Join(", ", body?.Errors ?? [])}");
+        return;
+    }
+
+    var formatted = JsonSerializer.Serialize(body?.Data, new JsonSerializerOptions { WriteIndented = true });
+    Console.WriteLine(formatted);
+}
+
+static async Task PrintApiErrorAsync(HttpResponseMessage response)
+{
+    if (response.IsSuccessStatusCode) return;
+    var error = await response.Content.ReadFromJsonAsync<ApiError>();
+    Console.WriteLine($"{error?.Code} - {error?.Message}");
+}
+
+record GraphqlRequestDto(string Query);
+record GraphqlResponseDto(JsonElement? Data, string[]? Errors);
