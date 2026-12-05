@@ -1,0 +1,8 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Assignment.GrpcService/Assignment.GrpcService.csproj" />
+    <Project Path="src/Support.Api/Support.Api.csproj" />
+    <Project Path="src/Support.Client/Support.Client.csproj" />
+    <Project Path="src/Support.Shared/Support.Shared.csproj" />
+  </Folder>
+</Solution>

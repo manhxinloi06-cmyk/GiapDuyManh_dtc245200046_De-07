@@ -1,0 +1,23 @@
+# .NET build artifacts
+bin/
+obj/
+out/
+*.user
+*.suo
+*.cache
+.vs/
+.vscode/
+.idea/
+TestResults/
+*.log
+
+# Environment
+.env
+*.local
+
+# OS
+Thumbs.db
+.DS_Store
+
+# Course materials (do not push to GitHub)
+tailieu/
