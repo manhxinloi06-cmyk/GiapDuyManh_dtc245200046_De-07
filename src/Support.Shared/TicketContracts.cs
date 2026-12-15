@@ -92,3 +92,22 @@ public sealed record TicketStatusChangedMessage(
     string? AssignedAgent,
     string Note,
     DateTimeOffset UpdatedAt);
+
+public static class MessagingNames
+{
+    public const string TicketAssignmentQueue = "support.ticket.assignment";
+}
+
+public sealed record TicketAssignmentJobMessage(
+    Guid TicketId,
+    string UserId,
+    string Title,
+    string Content,
+    string Priority,
+    DateTimeOffset CreatedAt);
+
+public sealed record AssignTicketInternalRequest(
+    string AssignedGroup,
+    string AssignedAgent,
+    string? UpdatedBy,
+    string? Note);
