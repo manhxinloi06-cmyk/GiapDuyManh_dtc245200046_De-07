@@ -1,4 +1,4 @@
-﻿using System.Net;
+using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
 using Microsoft.AspNetCore.SignalR.Client;
@@ -11,7 +11,7 @@ using var http = new HttpClient
     BaseAddress = new Uri(apiBaseUrl)
 };
 
-Console.WriteLine("=== Support.Client (Chapter 5 - REST + SignalR + GraphQL + gRPC) ===");
+Console.WriteLine("=== Support.Client (Chapter 6 - REST + SignalR + GraphQL + RabbitMQ Worker) ===");
 Console.WriteLine($"Target API: {apiBaseUrl}\n");
 
 // 1. Thiet lap ket noi SignalR voi WithAutomaticReconnect
@@ -20,6 +20,7 @@ await using var connection = new HubConnectionBuilder()
     .WithAutomaticReconnect()
     .Build();
 
+var assignedTcs = new TaskCompletionSource();
 var resolvedTcs = new TaskCompletionSource();
 
 connection.On<TicketStatusChangedMessage>("TicketStatusChanged", message =>
@@ -29,6 +30,11 @@ connection.On<TicketStatusChangedMessage>("TicketStatusChanged", message =>
         : $" | Group: {message.AssignedGroup} ({message.AssignedAgent})";
     Console.WriteLine(
         $"[SignalR {message.UpdatedAt:HH:mm:ss}] Ticket {message.TicketId}: {message.OldStatus} -> {message.NewStatus}{assignee} | Note: {message.Note}");
+
+    if (message.NewStatus == TicketStatuses.Assigned)
+    {
+        assignedTcs.TrySetResult();
+    }
 
     if (message.NewStatus == TicketStatuses.Resolved)
     {
@@ -65,18 +71,23 @@ var createRequest = new CreateTicketRequest(
     Priority: "High");
 
 var createResponse = await http.PostAsJsonAsync("/tickets", createRequest);
-if (createResponse.StatusCode != HttpStatusCode.Created)
+if (!createResponse.IsSuccessStatusCode)
 {
     await PrintApiErrorAsync(createResponse);
     return;
 }
 
 var created = await createResponse.Content.ReadFromJsonAsync<TicketDetailDto>();
-Console.WriteLine($"   Da tao ticket {created!.Id} (trang thai REST: {created.Status}, Group: {created.AssignedGroup ?? "chua gan"}, Agent: {created.AssignedAgent ?? "chua gan"})");
+Console.WriteLine($"   API tra ve {(int)createResponse.StatusCode} {createResponse.StatusCode}: Ticket {created!.Id} (trang thai ban dau: {created.Status})");
 
-// 4. Theo doi rieng ticket vua tao va mo phong cap nhat trang thai qua PATCH
+// 4. Theo doi rieng ticket vua tao va cho Assignment.Worker xu ly bat dong bo qua RabbitMQ
 await connection.InvokeAsync("WatchTicket", created.Id.ToString());
-await Task.Delay(300);
+Console.WriteLine("   Dang cho Assignment.Worker xu ly phan loai qua RabbitMQ...");
+var assignedResult = await Task.WhenAny(assignedTcs.Task, Task.Delay(TimeSpan.FromSeconds(4)));
+if (assignedResult != assignedTcs.Task)
+{
+    Console.WriteLine("   [Luu y] Chua nhan duoc thong bao Assigned (RabbitMQ hoac Assignment.Worker co the chua chay).");
+}
 
 Console.WriteLine("\n4. Cap nhat trang thai InProgress -> Resolved qua PATCH /tickets/{id}/status...");
 await http.PatchAsJsonAsync(
