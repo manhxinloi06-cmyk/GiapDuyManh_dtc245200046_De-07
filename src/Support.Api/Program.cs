@@ -8,6 +8,7 @@ using SupportSystem.Grpc;
 var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddSingleton<TicketStore>();
 builder.Services.AddSingleton<SimpleGraphqlExecutor>();
+builder.Services.AddSingleton<RabbitMqPublisher>();
 builder.Services.AddSignalR();
 
 var assignmentGrpcUrl = builder.Configuration["GrpcSettings:AssignmentServiceUrl"]
@@ -23,19 +24,20 @@ app.MapGet("/", () => Results.Ok(new
 {
     service = "Support.Api",
     status = "running",
-    stage = "Chapter 5 - REST + SignalR + GraphQL + gRPC Assignment",
+    stage = "Chapter 6 - Async Queue with RabbitMQ + Assignment.Worker",
     hub = "/hubs/tickets",
     graphqlEndpoint = "/graphql",
+    queue = MessagingNames.TicketAssignmentQueue,
     assignmentGrpcUrl
 }));
 
-// 1. Tao yeu cau ho tro moi va goi Assignment.GrpcService noi bo
+// 1. Tao yeu cau ho tro moi va dua vao hang doi RabbitMQ de Assignment.Worker xu ly bat dong bo
 app.MapPost("/tickets", async (
     CreateTicketRequest request,
     TicketStore store,
-    AssignmentService.AssignmentServiceClient assignmentClient,
+    RabbitMqPublisher publisher,
     IHubContext<TicketHub> hubContext,
-    HttpContext httpContext,
+    CancellationToken cancellationToken,
     ILogger<Program> logger) =>
 {
     if (string.IsNullOrWhiteSpace(request.UserId))
@@ -78,53 +80,17 @@ app.MapPost("/tickets", async (
         "Tao yeu cau ho tro moi",
         created.UpdatedAt));
 
-    try
-    {
-        var grpcReply = await assignmentClient.AssignTicketAsync(
-            new AssignTicketRequest
-            {
-                TicketId = created.Id.ToString(),
-                UserId = created.UserId,
-                Title = created.Title,
-                Content = created.Content,
-                Priority = created.Priority
-            },
-            deadline: DateTime.UtcNow.AddSeconds(5),
-            cancellationToken: httpContext.RequestAborted);
+    var job = new TicketAssignmentJobMessage(
+        created.Id,
+        created.UserId,
+        created.Title,
+        created.Content,
+        created.Priority,
+        created.CreatedAt);
 
-        var assigned = store.AssignTicket(
-            created.Id,
-            grpcReply.AssignedGroup,
-            grpcReply.AssignedAgent,
-            grpcReply.Note);
+    await publisher.TryPublishAssignmentJobAsync(job, cancellationToken);
 
-        if (assigned is not null)
-        {
-            created = assigned;
-            logger.LogInformation(
-                "Ticket {TicketId} assigned via gRPC to {Group} ({Agent})",
-                created.Id, created.AssignedGroup, created.AssignedAgent);
-
-            await PublishTicketNotificationAsync(hubContext, new TicketStatusChangedMessage(
-                created.Id,
-                created.UserId,
-                TicketStatuses.New,
-                created.Status,
-                created.AssignedGroup,
-                created.AssignedAgent,
-                grpcReply.Note,
-                created.UpdatedAt));
-        }
-    }
-    catch (RpcException ex)
-    {
-        // He thong van tiep tuc hoat dong o trang thai New neu Assignment.GrpcService tam dung
-        logger.LogWarning(
-            "Assignment.GrpcService unavailable for ticket {TicketId} ({StatusCode}): {Detail}. Ticket remains in New status.",
-            created.Id, ex.StatusCode, ex.Status.Detail);
-    }
-
-    return Results.Created($"/tickets/{created.Id}", created);
+    return Results.Accepted($"/tickets/{created.Id}", created);
 });
 
 // 2. Tra cuu danh sach yeu cau (ho tro loc theo status va priority)
@@ -208,6 +174,58 @@ app.MapPatch("/tickets/{id:guid}/status", async (
         updated.UpdatedAt));
 
     return Results.Ok(updated);
+});
+
+// 4b. Endpoint noi bo de Assignment.Worker cap nhat ket qua phan loai & gan nhom/nhan vien
+app.MapPatch("/tickets/{id:guid}/assign", async (
+    Guid id,
+    AssignTicketInternalRequest request,
+    TicketStore store,
+    IHubContext<TicketHub> hubContext,
+    ILogger<Program> logger) =>
+{
+    if (string.IsNullOrWhiteSpace(request.AssignedGroup) || string.IsNullOrWhiteSpace(request.AssignedAgent))
+    {
+        return Results.BadRequest(new ApiError("INVALID_ASSIGNMENT", "Thieu nhom hoac nhan vien xu ly."));
+    }
+
+    var existing = store.GetById(id);
+    if (existing is null)
+    {
+        return Results.NotFound(new ApiError("TICKET_NOT_FOUND", $"Khong tim thay yeu cau voi ma {id}."));
+    }
+
+    var note = string.IsNullOrWhiteSpace(request.Note)
+        ? $"Gan cho {request.AssignedGroup.Trim()} ({request.AssignedAgent.Trim()})"
+        : request.Note.Trim();
+
+    var assigned = store.AssignTicket(
+        id,
+        request.AssignedGroup.Trim(),
+        request.AssignedAgent.Trim(),
+        note,
+        string.IsNullOrWhiteSpace(request.UpdatedBy) ? "Assignment.Worker" : request.UpdatedBy.Trim());
+
+    if (assigned is null)
+    {
+        return Results.NotFound(new ApiError("TICKET_NOT_FOUND", $"Khong tim thay yeu cau voi ma {id}."));
+    }
+
+    logger.LogInformation(
+        "Ticket {TicketId} assigned by worker to {Group} ({Agent})",
+        id, assigned.AssignedGroup, assigned.AssignedAgent);
+
+    await PublishTicketNotificationAsync(hubContext, new TicketStatusChangedMessage(
+        assigned.Id,
+        assigned.UserId,
+        existing.Status,
+        assigned.Status,
+        assigned.AssignedGroup,
+        assigned.AssignedAgent,
+        note,
+        assigned.UpdatedAt));
+
+    return Results.Ok(assigned);
 });
 
 // 5. Tra cuu danh sach yeu cau theo nguoi gui
@@ -361,7 +379,12 @@ sealed class TicketStore
         }
     }
 
-    public TicketDetailDto? AssignTicket(Guid id, string assignedGroup, string assignedAgent, string note)
+    public TicketDetailDto? AssignTicket(
+        Guid id,
+        string assignedGroup,
+        string assignedAgent,
+        string note,
+        string changedBy = "Assignment.Worker")
     {
         lock (_lock)
         {
@@ -384,7 +407,7 @@ sealed class TicketStore
                 TicketStatuses.Assigned,
                 assignedGroup,
                 assignedAgent,
-                "Assignment.GrpcService",
+                changedBy,
                 note,
                 now));
 
