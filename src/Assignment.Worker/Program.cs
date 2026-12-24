@@ -49,6 +49,13 @@ await channel.QueueDeclareAsync(
     autoDelete: false,
     arguments: null);
 
+await channel.ExchangeDeclareAsync(
+    exchange: MessagingNames.TicketEventsExchange,
+    type: ExchangeType.Topic,
+    durable: true,
+    autoDelete: false,
+    arguments: null);
+
 await channel.BasicQosAsync(prefetchSize: 0, prefetchCount: 1, global: false);
 
 var consumer = new AsyncEventingBasicConsumer(channel);
@@ -93,7 +100,36 @@ consumer.ReceivedAsync += async (_, eventArgs) =>
             return;
         }
 
-        Console.WriteLine($"[Assigned] Ticket {job.TicketId} (Priority={job.Priority}) -> {group} ({agent})");
+        var assignedEvent = new TicketEvent(
+            EventId: Guid.NewGuid().ToString(),
+            EventType: MessagingNames.TicketAssignedRoutingKey,
+            Version: "1.0",
+            TicketId: job.TicketId,
+            UserId: job.UserId,
+            OldStatus: TicketStatuses.New,
+            NewStatus: TicketStatuses.Assigned,
+            AssignedGroup: group,
+            AssignedAgent: agent,
+            Note: note,
+            Timestamp: DateTimeOffset.UtcNow);
+
+        var eventBody = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(assignedEvent));
+        var eventProperties = new BasicProperties
+        {
+            ContentType = "application/json",
+            MessageId = assignedEvent.EventId,
+            Type = assignedEvent.EventType,
+            Persistent = true
+        };
+
+        await channel.BasicPublishAsync(
+            exchange: MessagingNames.TicketEventsExchange,
+            routingKey: MessagingNames.TicketAssignedRoutingKey,
+            mandatory: false,
+            basicProperties: eventProperties,
+            body: eventBody);
+
+        Console.WriteLine($"[Assigned] Ticket {job.TicketId} (Priority={job.Priority}) -> {group} ({agent}). Da phat event '{MessagingNames.TicketAssignedRoutingKey}'.");
         await channel.BasicAckAsync(eventArgs.DeliveryTag, multiple: false);
     }
     catch (Exception ex)
