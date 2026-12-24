@@ -61,6 +61,56 @@ public sealed class RabbitMqPublisher(
         }
     }
 
+    public async Task<bool> TryPublishTicketEventAsync(
+        TicketEvent ticketEvent,
+        string routingKey,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var connection = await GetOrCreateConnectionAsync(cancellationToken);
+            await using var channel = await connection.CreateChannelAsync(cancellationToken: cancellationToken);
+
+            await channel.ExchangeDeclareAsync(
+                exchange: MessagingNames.TicketEventsExchange,
+                type: ExchangeType.Topic,
+                durable: true,
+                autoDelete: false,
+                arguments: null,
+                cancellationToken: cancellationToken);
+
+            var body = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(ticketEvent));
+            var properties = new BasicProperties
+            {
+                ContentType = "application/json",
+                MessageId = ticketEvent.EventId,
+                Type = ticketEvent.EventType,
+                Persistent = true
+            };
+
+            await channel.BasicPublishAsync(
+                exchange: MessagingNames.TicketEventsExchange,
+                routingKey: routingKey,
+                mandatory: false,
+                basicProperties: properties,
+                body: body,
+                cancellationToken: cancellationToken);
+
+            logger.LogInformation(
+                "Published event {EventType} (EventId={EventId}) for ticket {TicketId} to exchange {Exchange}",
+                ticketEvent.EventType, ticketEvent.EventId, ticketEvent.TicketId, MessagingNames.TicketEventsExchange);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(
+                ex,
+                "RabbitMQ unavailable when publishing event {EventType} for ticket {TicketId}.",
+                ticketEvent.EventType, ticketEvent.TicketId);
+            return false;
+        }
+    }
+
     private async Task<IConnection> GetOrCreateConnectionAsync(CancellationToken cancellationToken)
     {
         if (_connection is { IsOpen: true })

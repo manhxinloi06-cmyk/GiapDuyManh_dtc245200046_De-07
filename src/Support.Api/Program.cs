@@ -1,22 +1,10 @@
-using Grpc.Core;
-using Grpc.Net.Client;
-using Microsoft.AspNetCore.SignalR;
 using Support.Api;
 using Support.Shared.Contracts;
-using SupportSystem.Grpc;
 
 var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddSingleton<TicketStore>();
 builder.Services.AddSingleton<SimpleGraphqlExecutor>();
 builder.Services.AddSingleton<RabbitMqPublisher>();
-builder.Services.AddSignalR();
-
-var assignmentGrpcUrl = builder.Configuration["GrpcSettings:AssignmentServiceUrl"]
-    ?? "http://localhost:5101";
-
-builder.Services.AddSingleton(_ => GrpcChannel.ForAddress(assignmentGrpcUrl));
-builder.Services.AddSingleton(provider =>
-    new AssignmentService.AssignmentServiceClient(provider.GetRequiredService<GrpcChannel>()));
 
 var app = builder.Build();
 
@@ -24,11 +12,10 @@ app.MapGet("/", () => Results.Ok(new
 {
     service = "Support.Api",
     status = "running",
-    stage = "Chapter 6 - Async Queue with RabbitMQ + Assignment.Worker",
-    hub = "/hubs/tickets",
+    stage = "Chapter 7 - Event-Driven Architecture & Pub/Sub",
     graphqlEndpoint = "/graphql",
     queue = MessagingNames.TicketAssignmentQueue,
-    assignmentGrpcUrl
+    eventExchange = MessagingNames.TicketEventsExchange
 }));
 
 // 1. Tao yeu cau ho tro moi va dua vao hang doi RabbitMQ de Assignment.Worker xu ly bat dong bo
@@ -36,7 +23,6 @@ app.MapPost("/tickets", async (
     CreateTicketRequest request,
     TicketStore store,
     RabbitMqPublisher publisher,
-    IHubContext<TicketHub> hubContext,
     CancellationToken cancellationToken,
     ILogger<Program> logger) =>
 {
@@ -70,15 +56,21 @@ app.MapPost("/tickets", async (
     logger.LogInformation("Created ticket {TicketId} for user {UserId} with priority {Priority}",
         created.Id, created.UserId, created.Priority);
 
-    await PublishTicketNotificationAsync(hubContext, new TicketStatusChangedMessage(
-        created.Id,
-        created.UserId,
-        "None",
-        created.Status,
-        created.AssignedGroup,
-        created.AssignedAgent,
-        "Tao yeu cau ho tro moi",
-        created.UpdatedAt));
+    await publisher.TryPublishTicketEventAsync(
+        new TicketEvent(
+            EventId: Guid.NewGuid().ToString(),
+            EventType: "ticket.created",
+            Version: "1.0",
+            TicketId: created.Id,
+            UserId: created.UserId,
+            OldStatus: "None",
+            NewStatus: created.Status,
+            AssignedGroup: created.AssignedGroup,
+            AssignedAgent: created.AssignedAgent,
+            Note: "Tao yeu cau ho tro moi",
+            Timestamp: created.UpdatedAt),
+        "ticket.created",
+        cancellationToken);
 
     var job = new TicketAssignmentJobMessage(
         created.Id,
@@ -123,12 +115,13 @@ app.MapGet("/tickets/{id:guid}", (Guid id, TicketStore store) =>
         : Results.Ok(ticket);
 });
 
-// 4. Cap nhat trang thai yeu cau (New, Assigned, InProgress, Resolved)
+// 4. Cap nhat trang thai yeu cau (New, Assigned, InProgress, Resolved) va phat su kien len Topic Exchange
 app.MapPatch("/tickets/{id:guid}/status", async (
     Guid id,
     UpdateTicketStatusRequest request,
     TicketStore store,
-    IHubContext<TicketHub> hubContext,
+    RabbitMqPublisher publisher,
+    CancellationToken cancellationToken,
     ILogger<Program> logger) =>
 {
     if (!TicketStatuses.IsValid(request.Status))
@@ -163,25 +156,30 @@ app.MapPatch("/tickets/{id:guid}/status", async (
     logger.LogInformation("Updated ticket {TicketId} status from {OldStatus} to {Status}",
         id, existing.Status, normalizedStatus);
 
-    await PublishTicketNotificationAsync(hubContext, new TicketStatusChangedMessage(
-        updated.Id,
-        updated.UserId,
-        existing.Status,
-        updated.Status,
-        updated.AssignedGroup,
-        updated.AssignedAgent,
-        note,
-        updated.UpdatedAt));
+    await publisher.TryPublishTicketEventAsync(
+        new TicketEvent(
+            EventId: Guid.NewGuid().ToString(),
+            EventType: MessagingNames.TicketStatusChangedRoutingKey,
+            Version: "1.0",
+            TicketId: updated.Id,
+            UserId: updated.UserId,
+            OldStatus: existing.Status,
+            NewStatus: updated.Status,
+            AssignedGroup: updated.AssignedGroup,
+            AssignedAgent: updated.AssignedAgent,
+            Note: note,
+            Timestamp: updated.UpdatedAt),
+        MessagingNames.TicketStatusChangedRoutingKey,
+        cancellationToken);
 
     return Results.Ok(updated);
 });
 
-// 4b. Endpoint noi bo de Assignment.Worker cap nhat ket qua phan loai & gan nhom/nhan vien
-app.MapPatch("/tickets/{id:guid}/assign", async (
+// 4b. Endpoint noi bo de Assignment.Worker luu ket qua phan loai & gan nhom/nhan vien
+app.MapPatch("/tickets/{id:guid}/assign", (
     Guid id,
     AssignTicketInternalRequest request,
     TicketStore store,
-    IHubContext<TicketHub> hubContext,
     ILogger<Program> logger) =>
 {
     if (string.IsNullOrWhiteSpace(request.AssignedGroup) || string.IsNullOrWhiteSpace(request.AssignedAgent))
@@ -215,16 +213,6 @@ app.MapPatch("/tickets/{id:guid}/assign", async (
         "Ticket {TicketId} assigned by worker to {Group} ({Agent})",
         id, assigned.AssignedGroup, assigned.AssignedAgent);
 
-    await PublishTicketNotificationAsync(hubContext, new TicketStatusChangedMessage(
-        assigned.Id,
-        assigned.UserId,
-        existing.Status,
-        assigned.Status,
-        assigned.AssignedGroup,
-        assigned.AssignedAgent,
-        note,
-        assigned.UpdatedAt));
-
     return Results.Ok(assigned);
 });
 
@@ -249,38 +237,7 @@ app.MapPost("/graphql", (GraphqlRequest request, TicketStore store, SimpleGraphq
         : Results.Ok(response);
 });
 
-app.MapHub<TicketHub>("/hubs/tickets");
-
 app.Run();
-
-static Task PublishTicketNotificationAsync(
-    IHubContext<TicketHub> hubContext,
-    TicketStatusChangedMessage message)
-{
-    return Task.WhenAll(
-        hubContext.Clients
-            .Group(TicketHubGroups.ForTicket(message.TicketId))
-            .SendAsync("TicketStatusChanged", message),
-        hubContext.Clients
-            .Group(TicketHubGroups.ForUser(message.UserId))
-            .SendAsync("TicketStatusChanged", message));
-}
-
-sealed class TicketHub : Hub
-{
-    public Task WatchTicket(string ticketId) =>
-        Groups.AddToGroupAsync(Context.ConnectionId, TicketHubGroups.ForTicket(ticketId));
-
-    public Task WatchUser(string userId) =>
-        Groups.AddToGroupAsync(Context.ConnectionId, TicketHubGroups.ForUser(userId));
-}
-
-static class TicketHubGroups
-{
-    public static string ForTicket(Guid ticketId) => ForTicket(ticketId.ToString());
-    public static string ForTicket(string ticketId) => $"ticket:{ticketId}";
-    public static string ForUser(string userId) => $"user:{userId.Trim().ToLowerInvariant()}";
-}
 
 sealed class TicketStore
 {
