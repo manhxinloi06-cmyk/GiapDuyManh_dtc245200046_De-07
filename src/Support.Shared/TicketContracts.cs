@@ -96,7 +96,25 @@ public sealed record TicketStatusChangedMessage(
 public static class MessagingNames
 {
     public const string TicketAssignmentQueue = "support.ticket.assignment";
+    public const string TicketEventsExchange = "support.ticket.events";
+    public const string TicketAssignedRoutingKey = "ticket.assigned";
+    public const string TicketStatusChangedRoutingKey = "ticket.status-changed";
+    public const string TicketAllEventsPattern = "ticket.*";
+    public const string NotificationQueue = "support.notifications.tickets";
 }
+
+public sealed record TicketEvent(
+    string EventId,
+    string EventType,
+    string Version,
+    Guid TicketId,
+    string UserId,
+    string OldStatus,
+    string NewStatus,
+    string? AssignedGroup,
+    string? AssignedAgent,
+    string Note,
+    DateTimeOffset Timestamp);
 
 public sealed record TicketAssignmentJobMessage(
     Guid TicketId,
