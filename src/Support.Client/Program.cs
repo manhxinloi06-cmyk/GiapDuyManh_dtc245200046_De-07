@@ -5,18 +5,20 @@ using Microsoft.AspNetCore.SignalR.Client;
 using Support.Shared.Contracts;
 
 var apiBaseUrl = args.Length > 0 ? args[0].TrimEnd('/') : "http://localhost:5000";
+var notificationBaseUrl = args.Length > 1 ? args[1].TrimEnd('/') : "http://localhost:5200";
 
 using var http = new HttpClient
 {
     BaseAddress = new Uri(apiBaseUrl)
 };
 
-Console.WriteLine("=== Support.Client (Chapter 6 - REST + SignalR + GraphQL + RabbitMQ Worker) ===");
-Console.WriteLine($"Target API: {apiBaseUrl}\n");
+Console.WriteLine("=== Support.Client (Chapter 7 - Event-Driven Pub/Sub + SignalR) ===");
+Console.WriteLine($"Support.Api URL:          {apiBaseUrl}");
+Console.WriteLine($"Notification.Service URL: {notificationBaseUrl}\n");
 
-// 1. Thiet lap ket noi SignalR voi WithAutomaticReconnect
+// 1. Thiet lap ket noi SignalR toi Notification.Service voi WithAutomaticReconnect
 await using var connection = new HubConnectionBuilder()
-    .WithUrl($"{apiBaseUrl}/hubs/tickets")
+    .WithUrl($"{notificationBaseUrl}/hubs/tickets")
     .WithAutomaticReconnect()
     .Build();
 
