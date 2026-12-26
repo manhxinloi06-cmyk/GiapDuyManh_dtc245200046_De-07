@@ -1,0 +1,77 @@
+services:
+  rabbitmq:
+    image: rabbitmq:3-management
+    container_name: support-rabbitmq
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  support-api:
+    build:
+      context: .
+      dockerfile: src/Support.Api/Dockerfile
+    image: support-system/support-api:latest
+    ports:
+      - "5000:8080"
+    environment:
+      RabbitMq__HostName: rabbitmq
+      GrpcSettings__AssignmentServiceUrl: http://assignment-grpc:8080
+      ASPNETCORE_URLS: http://+:8080
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+
+  notification-service:
+    build:
+      context: .
+      dockerfile: src/Notification.Service/Dockerfile
+    image: support-system/notification-service:latest
+    ports:
+      - "5200:8080"
+    environment:
+      RabbitMq__HostName: rabbitmq
+      ASPNETCORE_URLS: http://+:8080
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+
+  assignment-worker:
+    build:
+      context: .
+      dockerfile: src/Assignment.Worker/Dockerfile
+    image: support-system/assignment-worker:latest
+    environment:
+      RabbitMq__HostName: rabbitmq
+      SupportApi__BaseUrl: http://support-api:8080
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      support-api:
+        condition: service_started
+
+  assignment-grpc:
+    build:
+      context: .
+      dockerfile: src/Assignment.GrpcService/Dockerfile
+    image: support-system/assignment-grpc:latest
+    ports:
+      - "5101:8080"
+    environment:
+      ASPNETCORE_URLS: http://+:8080
+
+  support-client:
+    build:
+      context: .
+      dockerfile: src/Support.Client/Dockerfile
+    image: support-system/support-client:latest
+    profiles: ["client"]
+    command: ["http://support-api:8080", "http://notification-service:8080"]
+    depends_on:
+      - support-api
+      - notification-service
+      - assignment-worker
