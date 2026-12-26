@@ -2,11 +2,14 @@ using Notification.Service;
 using Support.Shared.Contracts;
 
 var builder = WebApplication.CreateBuilder(args);
+builder.Services.AddHealthChecks();
 builder.Services.AddSignalR();
 builder.Services.AddSingleton<NotificationStore>();
 builder.Services.AddHostedService<RabbitMqTicketEventSubscriber>();
 
 var app = builder.Build();
+
+app.MapHealthChecks("/health");
 
 app.MapGet("/", () => Results.Ok(new
 {

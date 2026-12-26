@@ -2,11 +2,14 @@ using Support.Api;
 using Support.Shared.Contracts;
 
 var builder = WebApplication.CreateBuilder(args);
+builder.Services.AddHealthChecks();
 builder.Services.AddSingleton<TicketStore>();
 builder.Services.AddSingleton<SimpleGraphqlExecutor>();
 builder.Services.AddSingleton<RabbitMqPublisher>();
 
 var app = builder.Build();
+
+app.MapHealthChecks("/health");
 
 app.MapGet("/", () => Results.Ok(new
 {
@@ -23,9 +26,22 @@ app.MapPost("/tickets", async (
     CreateTicketRequest request,
     TicketStore store,
     RabbitMqPublisher publisher,
+    HttpRequest httpRequest,
     CancellationToken cancellationToken,
     ILogger<Program> logger) =>
 {
+    var idempotencyKey = httpRequest.Headers["Idempotency-Key"].FirstOrDefault()?.Trim();
+    if (!string.IsNullOrWhiteSpace(idempotencyKey))
+    {
+        var existingByKey = store.GetByIdempotencyKey(idempotencyKey);
+        if (existingByKey is not null)
+        {
+            logger.LogInformation("Idempotent replay detected for IdempotencyKey={IdempotencyKey}, TicketId={TicketId}",
+                idempotencyKey, existingByKey.Id);
+            return Results.Accepted($"/tickets/{existingByKey.Id}", existingByKey);
+        }
+    }
+
     if (string.IsNullOrWhiteSpace(request.UserId))
     {
         return Results.BadRequest(new ApiError("INVALID_USER_ID", "Ma nguoi gui (UserId) khong duoc de trong."));
@@ -51,7 +67,8 @@ app.MapPost("/tickets", async (
         request.UserId.Trim(),
         request.Title.Trim(),
         request.Content.Trim(),
-        TicketPriorities.Normalize(priority));
+        TicketPriorities.Normalize(priority),
+        idempotencyKey);
 
     logger.LogInformation("Created ticket {TicketId} for user {UserId} with priority {Priority}",
         created.Id, created.UserId, created.Priority);
@@ -243,6 +260,7 @@ sealed class TicketStore
 {
     private readonly Lock _lock = new();
     private readonly List<TicketRecord> _tickets = [];
+    private readonly Dictionary<string, Guid> _idempotencyIndex = new(StringComparer.Ordinal);
 
     public TicketStore()
     {
@@ -256,7 +274,17 @@ sealed class TicketStore
         UpdateStatus(t2.Id, TicketStatuses.InProgress, "agent-billing-01", "Dang kiem tra log cong thanh toan");
     }
 
-    public TicketDetailDto Create(string userId, string title, string content, string priority)
+    public TicketDetailDto? GetByIdempotencyKey(string idempotencyKey)
+    {
+        lock (_lock)
+        {
+            return _idempotencyIndex.TryGetValue(idempotencyKey, out var ticketId)
+                ? _tickets.FirstOrDefault(t => t.Id == ticketId)?.ToDetailDto()
+                : null;
+        }
+    }
+
+    public TicketDetailDto Create(string userId, string title, string content, string priority, string? idempotencyKey = null)
     {
         var now = DateTimeOffset.UtcNow;
         var ticketId = Guid.NewGuid();
@@ -287,6 +315,19 @@ sealed class TicketStore
 
         lock (_lock)
         {
+            if (!string.IsNullOrWhiteSpace(idempotencyKey))
+            {
+                if (_idempotencyIndex.TryGetValue(idempotencyKey, out var existingId))
+                {
+                    var existing = _tickets.FirstOrDefault(t => t.Id == existingId);
+                    if (existing is not null)
+                    {
+                        return existing.ToDetailDto();
+                    }
+                }
+                _idempotencyIndex[idempotencyKey] = ticketId;
+            }
+
             _tickets.Add(record);
             return record.ToDetailDto();
         }
