@@ -12,9 +12,15 @@ using var http = new HttpClient
     BaseAddress = new Uri(apiBaseUrl)
 };
 
-Console.WriteLine("=== Support.Client (Chapter 7 - Event-Driven Pub/Sub + SignalR) ===");
+Console.WriteLine("=== Support.Client (Chapter 8 - Containerized, Health Check & Idempotency) ===");
 Console.WriteLine($"Support.Api URL:          {apiBaseUrl}");
 Console.WriteLine($"Notification.Service URL: {notificationBaseUrl}\n");
+
+// 0. Kiem tra /health cua cac dich vu
+var apiHealth = await http.GetStringAsync("/health");
+using var notifHttp = new HttpClient { BaseAddress = new Uri(notificationBaseUrl) };
+var notifHealth = await notifHttp.GetStringAsync("/health");
+Console.WriteLine($"0. Health Check -> Support.Api: {apiHealth} | Notification.Service: {notifHealth}");
 
 // 1. Thiet lap ket noi SignalR toi Notification.Service voi WithAutomaticReconnect
 await using var connection = new HubConnectionBuilder()
@@ -64,15 +70,22 @@ const string currentUser = "user03";
 await connection.InvokeAsync("WatchUser", currentUser);
 Console.WriteLine($"2. Da dang ky nhom SignalR cho nguoi dung '{currentUser}'.\n");
 
-// 3. Tao yeu cau ho tro moi qua REST API
-Console.WriteLine("3. Gui POST /tickets de tao yeu cau moi...");
+// 3. Tao yeu cau ho tro moi qua REST API kem Idempotency-Key
+Console.WriteLine("3. Gui POST /tickets (kem Idempotency-Key) de tao yeu cau moi...");
 var createRequest = new CreateTicketRequest(
     UserId: currentUser,
     Title: "Can ho tro cai dat VPN",
     Content: "Huong dan cau hinh VPN cho may tinh ca nhan khi lam viec tu xa",
     Priority: "High");
 
-var createResponse = await http.PostAsJsonAsync("/tickets", createRequest);
+var idempotencyKey = $"req-{Guid.NewGuid():N}";
+using var createMsg = new HttpRequestMessage(HttpMethod.Post, "/tickets")
+{
+    Content = JsonContent.Create(createRequest)
+};
+createMsg.Headers.Add("Idempotency-Key", idempotencyKey);
+
+var createResponse = await http.SendAsync(createMsg);
 if (!createResponse.IsSuccessStatusCode)
 {
     await PrintApiErrorAsync(createResponse);
@@ -81,6 +94,16 @@ if (!createResponse.IsSuccessStatusCode)
 
 var created = await createResponse.Content.ReadFromJsonAsync<TicketDetailDto>();
 Console.WriteLine($"   API tra ve {(int)createResponse.StatusCode} {createResponse.StatusCode}: Ticket {created!.Id} (trang thai ban dau: {created.Status})");
+
+// Thu gui lai cung Idempotency-Key de kiem tra chong trung lap
+using var retryMsg = new HttpRequestMessage(HttpMethod.Post, "/tickets")
+{
+    Content = JsonContent.Create(createRequest)
+};
+retryMsg.Headers.Add("Idempotency-Key", idempotencyKey);
+var retryResponse = await http.SendAsync(retryMsg);
+var retried = await retryResponse.Content.ReadFromJsonAsync<TicketDetailDto>();
+Console.WriteLine($"   Retry cung Idempotency-Key -> TicketId tra ve: {retried?.Id} (Trung khop: {retried?.Id == created.Id})");
 
 // 4. Theo doi rieng ticket vua tao va cho Assignment.Worker xu ly bat dong bo qua RabbitMQ
 await connection.InvokeAsync("WatchTicket", created.Id.ToString());
