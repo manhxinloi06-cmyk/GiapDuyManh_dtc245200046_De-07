@@ -43,7 +43,7 @@ Dự án bài tập lớn học phần **Phát triển ứng dụng phân tán**
 
 ---
 
-## 2. Hướng dẫn chạy toàn bộ hệ thống bằng Docker Compose (Bài 8)
+## 2. Hướng dẫn chạy toàn bộ hệ thống bằng Docker Compose
 
 ### Yêu cầu môi trường
 - [Docker Desktop](https://www.docker.com/products/docker-desktop/) (hoặc Docker Engine + Docker Compose)
