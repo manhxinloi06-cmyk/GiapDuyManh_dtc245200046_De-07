@@ -1,6 +1,6 @@
-# Đề tài 07 — Hệ thống hỗ trợ yêu cầu khách hàng (Giai đoạn Bài 1 – Bài 8)
+# Đề tài 07 — Hệ thống hỗ trợ yêu cầu khách hàng 
 
-Dự án bài tập lớn học phần **Phát triển ứng dụng phân tán** (.NET 10, ASP.NET Core Minimal API), được xây dựng tuần tự theo từng giai đoạn bài giảng từ **Bài 1 đến Bài 8**.
+Dự án bài tập lớn học phần **Phát triển ứng dụng phân tán** (.NET 10, ASP.NET Core Minimal API), được xây dựng tuần tự theo từng giai đoạn.
 
 ---
 
